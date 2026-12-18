@@ -1,0 +1,372 @@
+<#
+.SYNOPSIS
+    Checks that a domain service account can log on to this server as a batch job
+    and can authenticate to SQL Server with Windows authentication.
+
+.DESCRIPTION
+    Read-only checks:
+      1. AD state of the account: enabled, locked out, expired, password expired,
+         "must change password", and the "Log On To" workstation restriction.
+      2. Effective user rights on this server (Log on as a batch job, the Deny rights,
+         and network logon). Rights granted through groups count too, using the account's
+         real token groups.
+      3. (Optional) The SQL Server view as the identity running this script:
+         xp_logininfo shows whether the account has a login, directly or through a group.
+
+    Live test (unless you use -SkipLiveTest):
+      4. Registers a temporary scheduled task that runs as the account with an S4U
+         ("do not store password") logon. S4U is a batch logon, so it only starts if
+         the account really can log on as a batch job. The task runs a small probe that
+         checks the token, then connects to SQL Server with SqlClient and with sqlcmd.exe.
+         The task and its temporary folder are deleted at the end.
+
+    You do not need the account's password. Run the script elevated (SYSTEM or local admin).
+
+.NOTES
+    Output goes to stdout as [PASS]/[FAIL]/[WARN]/[INFO] lines. The exit code is 0 when
+    nothing failed and 1 otherwise. Compatible with Windows PowerShell 5.1.
+    If your vendor tool can't pass parameters, edit the defaults below.
+#>
+param(
+    [string]$Account     = 'DOMAIN\account',  # NetBIOS form: DOMAIN\sam
+    [string]$SqlInstance = 'localhost',           # e.g. localhost, .\INSTANCE, SQLHOST\INST, SQLHOST,1433
+    [string]$Database    = 'master',
+    [switch]$SkipLiveTest                         # only run the read-only checks
+)
+
+$ErrorActionPreference = 'Stop'
+$script:Failures = 0
+
+function Out-Result([string]$Status, [string]$Message) {
+    if ($Status -eq 'FAIL') { $script:Failures++ }
+    Write-Output ('[{0}] {1}' -f $Status, $Message)
+}
+
+function ConvertTo-SidString([string]$Value) {
+    $Value = $Value.Trim()
+    if ($Value.StartsWith('*')) { return $Value.Substring(1) }
+    if ($Value -match '^S-1-') { return $Value }
+    try { return (New-Object Security.Principal.NTAccount $Value).Translate([Security.Principal.SecurityIdentifier]).Value }
+    catch { return $Value }
+}
+
+function Get-NameForSid([string]$Sid) {
+    try { return (New-Object Security.Principal.SecurityIdentifier $Sid).Translate([Security.Principal.NTAccount]).Value }
+    catch { return $Sid }
+}
+
+function Get-UserRights {
+    # Effective local user rights (includes rights applied by GPO), as Right -> SID[]
+    $tmp = Join-Path $env:TEMP ('ur_{0}.inf' -f [guid]::NewGuid())
+    try {
+        $null = & secedit.exe /export /areas USER_RIGHTS /cfg $tmp /quiet
+        $table = @{}
+        foreach ($line in (Get-Content -Path $tmp)) {
+            if ($line -match '^\s*(Se\w+)\s*=\s*(.*)$') {
+                $table[$matches[1]] = @($matches[2] -split ',' | Where-Object { $_.Trim() } | ForEach-Object { ConvertTo-SidString $_ })
+            }
+        }
+        return $table
+    }
+    finally { Remove-Item -Path $tmp -ErrorAction SilentlyContinue }
+}
+
+function Get-MatchingHolders($Rights, [string]$RightName, [string[]]$Sids) {
+    if (-not $Rights.ContainsKey($RightName)) { return @() }
+    return @($Rights[$RightName] | Where-Object { $Sids -contains $_ })
+}
+
+function Format-Sids([string[]]$Sids) {
+    return (($Sids | ForEach-Object { Get-NameForSid $_ }) -join ', ')
+}
+
+# ---------------------------------------------------------------------------------
+# 0. Pre-flight
+# ---------------------------------------------------------------------------------
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdmin = (New-Object Security.Principal.WindowsPrincipal $me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Out-Result 'INFO' ("Checking {0} on {1}; script running as {2} (elevated: {3})" -f $Account, $env:COMPUTERNAME, $me.Name, $isAdmin)
+if (-not $isAdmin) {
+    Out-Result 'WARN' 'Not elevated: the user-rights export and the live logon test need SYSTEM or local admin.'
+}
+
+$sam = ($Account -split '\\')[-1]
+$domainDns = $null
+try { $domainDns = [DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain().Name } catch { }
+
+# ---------------------------------------------------------------------------------
+# 1. Account state in Active Directory (ADSI, no RSAT module needed)
+# ---------------------------------------------------------------------------------
+Write-Output ''
+Write-Output '=== 1. Active Directory account state ==='
+$adUser = $null
+try {
+    $ds = [adsisearcher]"(&(objectCategory=person)(objectClass=user)(sAMAccountName=$sam))"
+    $ds.PropertiesToLoad.AddRange([string[]]@('distinguishedName','userPrincipalName','userAccountControl','accountExpires','pwdLastSet','userWorkstations','lastLogonTimestamp'))
+    $adUser = $ds.FindOne()
+}
+catch { Out-Result 'WARN' "AD lookup failed: $($_.Exception.Message)" }
+
+$upn = $null
+if ($null -eq $adUser) {
+    Out-Result 'FAIL' "Account '$sam' not found in the computer's domain ($domainDns)."
+}
+else {
+    $p = $adUser.Properties
+    Out-Result 'INFO' ("DN: {0}" -f $p['distinguishedname'][0])
+
+    $uac = [int]$p['useraccountcontrol'][0]
+    if ($uac -band 0x2) { Out-Result 'FAIL' 'Account is DISABLED.' } else { Out-Result 'PASS' 'Account is enabled.' }
+    if ($uac -band 0x10000) { Out-Result 'INFO' 'Password is set to never expire.' }
+
+    $accExp = [int64]$p['accountexpires'][0]
+    if ($accExp -eq 0 -or $accExp -eq [int64]::MaxValue) {
+        Out-Result 'PASS' 'Account never expires.'
+    }
+    else {
+        $expDate = [datetime]::FromFileTimeUtc($accExp)
+        if ($expDate -lt [datetime]::UtcNow) { Out-Result 'FAIL' "Account EXPIRED on $expDate UTC." }
+        else { Out-Result 'INFO' "Account expires on $expDate UTC." }
+    }
+
+    if ($p['pwdlastset'].Count -gt 0 -and [int64]$p['pwdlastset'][0] -eq 0) {
+        Out-Result 'FAIL' "'User must change password at next logon' is set; non-interactive logons will fail."
+    }
+
+    if ($p['userworkstations'].Count -gt 0 -and $p['userworkstations'][0]) {
+        $ws = @($p['userworkstations'][0] -split ',' | ForEach-Object { $_.Trim() })
+        if ($ws -contains $env:COMPUTERNAME) { Out-Result 'PASS' "'Log On To' list includes $env:COMPUTERNAME." }
+        else { Out-Result 'FAIL' ("'Log On To' is restricted to [{0}] and does not include {1}." -f ($ws -join ', '), $env:COMPUTERNAME) }
+    }
+    else { Out-Result 'PASS' "No 'Log On To' workstation restriction." }
+
+    if ($p['lastlogontimestamp'].Count -gt 0) {
+        Out-Result 'INFO' ("lastLogonTimestamp (approx., replicates every ~14 days): {0}" -f [datetime]::FromFileTime([int64]$p['lastlogontimestamp'][0]))
+    }
+
+    # Constructed attributes can only be read with a base-scope search
+    try {
+        $bs = New-Object DirectoryServices.DirectorySearcher($adUser.GetDirectoryEntry(), '(objectClass=*)',
+              [string[]]@('msDS-User-Account-Control-Computed','msDS-UserPasswordExpiryTimeComputed'), [DirectoryServices.SearchScope]::Base)
+        $c = $bs.FindOne().Properties
+        $uacc = [int]$c['msds-user-account-control-computed'][0]
+        if ($uacc -band 0x10) { Out-Result 'FAIL' 'Account is LOCKED OUT.' } else { Out-Result 'PASS' 'Account is not locked out.' }
+        if ($uacc -band 0x800000) { Out-Result 'FAIL' 'Password has EXPIRED.' } else { Out-Result 'PASS' 'Password has not expired.' }
+        $pwdExp = [int64]$c['msds-userpasswordexpirytimecomputed'][0]
+        if ($pwdExp -gt 0 -and $pwdExp -lt [int64]::MaxValue) {
+            Out-Result 'INFO' ("Password expires on {0}" -f [datetime]::FromFileTime($pwdExp))
+        }
+    }
+    catch { Out-Result 'WARN' "Could not read lockout/password-expiry state: $($_.Exception.Message)" }
+
+    if ($p['userprincipalname'].Count -gt 0) { $upn = [string]$p['userprincipalname'][0] }
+    elseif ($domainDns) { $upn = "$sam@$domainDns" }
+}
+
+# ---------------------------------------------------------------------------------
+# 2. Token groups (S4U identification token: no password, no logon session)
+# ---------------------------------------------------------------------------------
+Write-Output ''
+Write-Output '=== 2. Token / group membership ==='
+$sids = @()
+if ($upn) {
+    try {
+        $wi = New-Object Security.Principal.WindowsIdentity($upn)
+        $sids = @($wi.User.Value) + @($wi.Groups | ForEach-Object { $_.Value })
+        Out-Result 'PASS' ("Windows can build a token for {0} ({1} SIDs including groups)." -f $upn, $sids.Count)
+    }
+    catch { Out-Result 'FAIL' "Could not build a token for $upn : $($_.Exception.GetBaseException().Message)" }
+}
+if ($sids.Count -eq 0) {
+    try {
+        $sids = @((New-Object Security.Principal.NTAccount $Account).Translate([Security.Principal.SecurityIdentifier]).Value)
+        Out-Result 'WARN' 'Using the account SID only; rights granted through groups will not be detected.'
+    }
+    catch { Out-Result 'FAIL' "Cannot resolve $Account to a SID." }
+}
+
+# ---------------------------------------------------------------------------------
+# 3. Effective user rights on this server
+# ---------------------------------------------------------------------------------
+Write-Output ''
+Write-Output '=== 3. User rights on this server ==='
+$rightsBefore = $null
+$batchBefore = @()
+if ($isAdmin -and $sids.Count -gt 0) {
+    try {
+        $rightsBefore = Get-UserRights
+
+        $batchBefore = Get-MatchingHolders $rightsBefore 'SeBatchLogonRight' $sids
+        if ($batchBefore.Count -gt 0) { Out-Result 'PASS' ("'Log on as a batch job' granted via: {0}" -f (Format-Sids $batchBefore)) }
+        else { Out-Result 'FAIL' "'Log on as a batch job' is NOT granted to the account or any of its groups." }
+
+        $denyBatch = Get-MatchingHolders $rightsBefore 'SeDenyBatchLogonRight' $sids
+        if ($denyBatch.Count -gt 0) { Out-Result 'FAIL' ("'Deny log on as a batch job' applies via: {0} (Deny wins over Allow)" -f (Format-Sids $denyBatch)) }
+        else { Out-Result 'PASS' "No 'Deny log on as a batch job' entry applies." }
+
+        $net = Get-MatchingHolders $rightsBefore 'SeNetworkLogonRight' $sids
+        if ($net.Count -gt 0) { Out-Result 'PASS' ("'Access this computer from the network' granted via: {0}" -f (Format-Sids $net)) }
+        else { Out-Result 'WARN' "'Access this computer from the network' is not granted; Windows auth to a SQL Server on THIS host may fail." }
+
+        $denyNet = Get-MatchingHolders $rightsBefore 'SeDenyNetworkLogonRight' $sids
+        if ($denyNet.Count -gt 0) { Out-Result 'WARN' ("'Deny access to this computer from the network' applies via: {0}" -f (Format-Sids $denyNet)) }
+
+        $denySvc = Get-MatchingHolders $rightsBefore 'SeDenyServiceLogonRight' $sids
+        if ($denySvc.Count -gt 0) { Out-Result 'INFO' ("'Deny log on as a service' applies via: {0}" -f (Format-Sids $denySvc)) }
+    }
+    catch { Out-Result 'WARN' "Could not export user rights: $($_.Exception.Message)" }
+}
+else { Out-Result 'WARN' 'Skipped (needs elevation and a resolvable account).' }
+
+# ---------------------------------------------------------------------------------
+# 4. Live test: run a probe AS the account through an S4U (batch) logon
+# ---------------------------------------------------------------------------------
+$probe = @'
+param([string]$SqlInstance, [string]$Database)
+$out = Join-Path $PSScriptRoot 'result.txt'
+function W([string]$s) { Add-Content -Path $out -Value $s -Encoding UTF8 }
+
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+W ('[PASS] Logged on and running as {0}' -f $id.Name)
+if (@($id.Groups | ForEach-Object { $_.Value }) -contains 'S-1-5-3') { W '[PASS] Token contains the BATCH logon SID (S-1-5-3).' }
+else { W '[WARN] BATCH logon SID not found in token.' }
+
+# SQL via .NET SqlClient (no extra modules needed)
+try {
+    $cs = "Server=$SqlInstance;Database=$Database;Integrated Security=SSPI;Connect Timeout=15;Application Name=SvcAccountTest"
+    $cn = New-Object System.Data.SqlClient.SqlConnection $cs
+    $cn.Open()
+    $cmd = $cn.CreateCommand()
+    $cmd.CommandText = "SELECT SUSER_SNAME(), DB_NAME(), CONVERT(nvarchar(20), CONNECTIONPROPERTY('auth_scheme')), IS_SRVROLEMEMBER('sysadmin'), CONVERT(nvarchar(50), SERVERPROPERTY('ProductVersion'))"
+    $r = $cmd.ExecuteReader()
+    $null = $r.Read()
+    W ('[PASS] SqlClient connected: login={0}; db={1}; auth={2}; sysadmin={3}; version={4}' -f $r[0], $r[1], $r[2], $r[3], $r[4])
+    $r.Close(); $cn.Close()
+}
+catch { W ('[FAIL] SqlClient could not connect to {0}/{1}: {2}' -f $SqlInstance, $Database, $_.Exception.GetBaseException().Message) }
+
+# SQL via sqlcmd.exe (checks the utility is on PATH and executable for this account)
+$sqlcmd = Get-Command sqlcmd.exe -ErrorAction SilentlyContinue
+if ($sqlcmd) {
+    $o = & $sqlcmd.Source -S $SqlInstance -d $Database -E -l 15 -b -h -1 -W -Q "SET NOCOUNT ON; SELECT SUSER_SNAME();" 2>&1
+    $text = (@($o) | ForEach-Object { "$_" }) -join ' '
+    if ($LASTEXITCODE -eq 0) { W ('[PASS] sqlcmd ({0}) connected as: {1}' -f $sqlcmd.Source, $text.Trim()) }
+    else { W ('[FAIL] sqlcmd ({0}) exit code {1}: {2}' -f $sqlcmd.Source, $LASTEXITCODE, $text.Trim()) }
+}
+else { W '[WARN] sqlcmd.exe is not on the PATH for this account.' }
+
+$mods = @(Get-Module -ListAvailable -Name SqlServer, SQLPS | ForEach-Object { '{0} {1}' -f $_.Name, $_.Version })
+if ($mods.Count -gt 0) { W ('[INFO] SQL PowerShell modules visible: {0}' -f ($mods -join ', ')) }
+else { W '[INFO] No SqlServer/SQLPS PowerShell module visible to this account.' }
+'@
+
+Write-Output ''
+Write-Output '=== 4. Live batch-logon test (scheduled task, S4U) ==='
+if ($SkipLiveTest) {
+    Out-Result 'INFO' 'Skipped (-SkipLiveTest).'
+}
+elseif (-not $isAdmin) {
+    Out-Result 'WARN' 'Skipped (needs elevation).'
+}
+else {
+    $tag        = 'SvcAccountTest_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $work       = Join-Path $env:ProgramData $tag
+    $probeFile  = Join-Path $work 'probe.ps1'
+    $resultFile = Join-Path $work 'result.txt'
+    try {
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        $null = & icacls.exe $work /grant ('{0}:(OI)(CI)M' -f $Account)
+        Set-Content -Path $probeFile -Value $probe -Encoding UTF8
+
+        $arg = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -SqlInstance "{1}" -Database "{2}"' -f $probeFile, $SqlInstance, $Database
+        $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg -WorkingDirectory $work
+        $principal = New-ScheduledTaskPrincipal -UserId $Account -LogonType S4U -RunLevel Limited
+        $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName $tag -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $tag
+
+        # 0x41301 running, 0x41303 not yet run, 0x41325 queued
+        $pending  = @(267009, 267011, 267045)
+        $deadline = (Get-Date).AddSeconds(120)
+        do {
+            Start-Sleep -Seconds 2
+            $info = Get-ScheduledTaskInfo -TaskName $tag
+            $res  = [int64]$info.LastTaskResult -band [int64]4294967295
+        } while (($pending -contains $res) -and ((Get-Date) -lt $deadline))
+
+        if (Test-Path $resultFile) {
+            Out-Result 'PASS' "The account logged on as a batch job on $env:COMPUTERNAME and ran the probe:"
+            foreach ($line in (Get-Content -Path $resultFile)) {
+                Write-Output ('    ' + $line)
+                if ($line.StartsWith('[FAIL]')) { $script:Failures++ }
+            }
+        }
+        elseif ($pending -contains $res) {
+            Out-Result 'FAIL' 'The task did not finish within 120 seconds.'
+        }
+        else {
+            $msg = '0x{0:X8}' -f $res
+            if (($res -shr 16) -eq 0x8007) {
+                $msg += ' - ' + (New-Object ComponentModel.Win32Exception ([int]($res -band 65535))).Message
+            }
+            Out-Result 'FAIL' "Batch logon failed: $msg"
+            Out-Result 'INFO' 'Matching detail is in the Security log on this server: event 4625 (logon type 4) for the account.'
+        }
+    }
+    catch { Out-Result 'FAIL' "Live test error: $($_.Exception.GetBaseException().Message)" }
+    finally {
+        try { Stop-ScheduledTask -TaskName $tag -ErrorAction SilentlyContinue } catch { }
+        try { Unregister-ScheduledTask -TaskName $tag -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        Remove-Item -Path $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Task Scheduler can grant "Log on as a batch job" by itself when a task is registered.
+    # Compare with the pre-test export so that grant doesn't hide a misconfiguration.
+    if ($null -ne $rightsBefore -and $batchBefore.Count -eq 0) {
+        try {
+            $batchAfter = Get-MatchingHolders (Get-UserRights) 'SeBatchLogonRight' $sids
+            if ($batchAfter.Count -gt 0) {
+                Out-Result 'WARN' ("Registering the test task added 'Log on as a batch job' locally for: {0}. " -f (Format-Sids $batchAfter) +
+                    'The section 3 result is the real configuration; fix it in the GPO and review this local grant.')
+            }
+        }
+        catch { }
+    }
+}
+
+# ---------------------------------------------------------------------------------
+# 5. SQL Server view, as the identity running this script (optional)
+# ---------------------------------------------------------------------------------
+Write-Output ''
+Write-Output ("=== 5. SQL Server login mapping (queried as {0}) ===" -f $me.Name)
+try {
+    $cn = New-Object System.Data.SqlClient.SqlConnection "Server=$SqlInstance;Database=master;Integrated Security=SSPI;Connect Timeout=15;Application Name=SvcAccountTest"
+    $cn.Open()
+    $cmd = $cn.CreateCommand()
+    $cmd.CommandText = "EXEC master.sys.xp_logininfo @acctname = @a, @option = 'all';"
+    $null = $cmd.Parameters.AddWithValue('@a', $Account)
+    $r = $cmd.ExecuteReader()
+    $rows = 0
+    while ($r.Read()) {
+        $rows++
+        Out-Result 'INFO' ('xp_logininfo: account={0}; type={1}; privilege={2}; mapped login={3}; via={4}' -f $r[0], $r[1], $r[2], $r[3], $r[4])
+    }
+    $r.Close()
+    if ($rows -eq 0) { Out-Result 'FAIL' "SQL Server has no login for $Account, directly or through a Windows group." }
+
+    $cmd = $cn.CreateCommand()
+    $cmd.CommandText = "SELECT name, is_disabled FROM sys.server_principals WHERE name = @a;"
+    $null = $cmd.Parameters.AddWithValue('@a', $Account)
+    $r = $cmd.ExecuteReader()
+    while ($r.Read()) {
+        if ($r[1]) { Out-Result 'FAIL' "SQL login [$($r[0])] is DISABLED." } else { Out-Result 'PASS' "SQL login [$($r[0])] exists and is enabled." }
+    }
+    $r.Close(); $cn.Close()
+}
+catch {
+    Out-Result 'INFO' ("Skipped: {0} can't query SQL Server here ({1}). Section 4 is the check that matters." -f $me.Name, $_.Exception.GetBaseException().Message)
+}
+
+Write-Output ''
+if ($script:Failures -eq 0) { Write-Output 'RESULT: all checks passed.'; exit 0 }
+else { Write-Output ("RESULT: {0} check(s) failed." -f $script:Failures); exit 1 }
